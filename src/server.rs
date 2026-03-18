@@ -3,8 +3,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::Mutex,
+    net::{TcpListener, TcpStream, tcp::OwnedWriteHalf},
+    sync::{Mutex, mpsc::UnboundedSender},
 };
 use tracing::{error, info, warn};
 
@@ -13,6 +13,7 @@ use crate::topic_holder::{InMemoryTopicHandler, Topic, TopicHandler};
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Response {
     TopicCreated { topic_id: u64, topic_name: String },
+    Message { topic_id: u64, data: String },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -61,18 +62,30 @@ where
     }
 
     async fn handle_connection(
-        mut socket: TcpStream,
+        socket: TcpStream,
         topic_manager: Arc<Mutex<T>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut reader, mut writer) = socket.into_split();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Response>();
+
+        tokio::spawn(async move {
+            while let Some(response) = rx.recv().await {
+                if let Err(e) = Self::send_response(&mut writer, &response).await {
+                    error!("Failed to send response: {}", e);
+                    break;
+                }
+            }
+        });
+
         loop {
             let mut len = [0_u8; 4];
-            let num_bytes = match socket.read_exact(&mut len).await {
+            let num_bytes = match reader.read_exact(&mut len).await {
                 Ok(_) => u32::from_be_bytes(len) as usize,
                 Err(_) => return Ok(()), // disconnected
             };
 
             let mut buffer = vec![0_u8; num_bytes];
-            if socket.read_exact(&mut buffer).await.is_err() {
+            if reader.read_exact(&mut buffer).await.is_err() {
                 error!("Failed to read exact number of bytes");
                 continue;
             }
@@ -89,7 +102,7 @@ where
 
             match data {
                 Data::SubcribeReq { topic_id } => {
-                    Self::handle_sub(topic_manager.clone(), topic_id).await;
+                    Self::handle_sub(topic_manager.clone(), topic_id, tx.clone()).await;
                 }
                 Data::DesubReq { topic_id } => {
                     Self::handle_desub(topic_manager.clone(), topic_id).await;
@@ -99,7 +112,7 @@ where
                 }
                 Data::CreateRequest { topic_name } => {
                     if let Err(e) =
-                        Self::handle_create(&mut socket, topic_manager.clone(), topic_name).await
+                        Self::handle_create(topic_manager.clone(), topic_name, tx.clone()).await
                     {
                         error!("Error handling create request: {}", e);
                     }
@@ -109,7 +122,7 @@ where
     }
 
     async fn send_response(
-        socket: &mut TcpStream,
+        socket: &mut OwnedWriteHalf,
         response: &Response,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let json = serde_json::to_string(response)?;
@@ -121,12 +134,30 @@ where
         Ok(())
     }
 
-    async fn handle_sub(topic_manager: Arc<Mutex<T>>, topic_id: u64) {
+    async fn handle_sub(
+        topic_manager: Arc<Mutex<T>>,
+        topic_id: u64,
+        response_sender: UnboundedSender<Response>,
+    ) {
         let mut manager = topic_manager.lock().await;
-        if let Err(err) = manager.sub_to_topic(topic_id).await {
-            warn!("Subscribe failed for topic {topic_id}: {err:?}");
-        } else {
-            info!("Successfully subscribed to topic {}", topic_id);
+        match manager.sub_to_topic(topic_id).await {
+            Ok(mut receiver) => {
+                info!("Successfully subscribed to topic {}", topic_id);
+                tokio::spawn(async move {
+                    while let Some(msg) = receiver.recv().await {
+                        let response = Response::Message {
+                            topic_id,
+                            data: msg,
+                        };
+                        if response_sender.send(response).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                warn!("Subscribe failed for topic {topic_id}: {err:?}");
+            }
         }
     }
 
@@ -145,19 +176,31 @@ where
     }
 
     async fn handle_create(
-        socket: &mut TcpStream,
         topic_manager: Arc<Mutex<T>>,
         topic_name: String,
+        response_sender: UnboundedSender<Response>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut manager = topic_manager.lock().await;
         match manager.create_and_sub_to_topic(topic_name.clone()).await {
-            Ok((id, _receiver)) => {
+            Ok((id, mut receiver)) => {
                 info!("Created topic '{}' with ID: {}", topic_name, id);
                 let response = Response::TopicCreated {
                     topic_id: id,
                     topic_name,
                 };
-                Self::send_response(socket, &response).await?;
+                response_sender.send(response)?;
+
+                tokio::spawn(async move {
+                    while let Some(msg) = receiver.recv().await {
+                        let response = Response::Message {
+                            topic_id: id,
+                            data: msg,
+                        };
+                        if response_sender.send(response).is_err() {
+                            break;
+                        }
+                    }
+                });
             }
             Err(err) => {
                 error!("Create topic failed: {err:?}");
