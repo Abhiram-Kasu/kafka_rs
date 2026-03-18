@@ -4,6 +4,7 @@ use tokio::sync::{
     Mutex,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
+use tracing::{error, info, warn};
 
 pub trait Topic {
     type TopicName;
@@ -31,7 +32,7 @@ pub trait TopicHandler: Send {
     async fn create_and_sub_to_topic(
         &mut self,
         topic_name: <Self::TopicType as Topic>::TopicName,
-    ) -> Result<UnboundedReceiver<Self::Data>, Self::CreateGroupError>;
+    ) -> Result<(Self::TopicId, UnboundedReceiver<Self::Data>), Self::CreateGroupError>;
 }
 
 type SafeSenders<T> = Mutex<Vec<UnboundedSender<T>>>;
@@ -70,22 +71,31 @@ impl<T: Send + Sync + Clone + 'static> TopicHandler for InMemoryTopicHandler<T> 
         let topics = self.topics.lock().await;
         match topics.get(&topic_id) {
             Some(topic) => {
+                info!("Subscribing to topic: {} (ID: {})", topic.name, topic_id);
                 let (sender, receiver) = unbounded_channel::<Self::Data>();
                 let mut listeners = topic.listeners.lock().await;
                 listeners.push(sender);
                 Ok(receiver)
             }
-            None => Err(GroupNotFoundError),
+            None => {
+                warn!(
+                    "Attempted to subscribe to non-existent topic ID: {}",
+                    topic_id
+                );
+                Err(GroupNotFoundError)
+            }
         }
     }
 
     async fn create_and_sub_to_topic(
         &mut self,
         topic_name: <Self::TopicType as Topic>::TopicName,
-    ) -> Result<UnboundedReceiver<Self::Data>, Self::CreateGroupError> {
+    ) -> Result<(Self::TopicId, UnboundedReceiver<Self::Data>), Self::CreateGroupError> {
         let mut topics = self.topics.lock().await;
         let (sender, receiver) = unbounded_channel::<Self::Data>();
         let id = topics.len() as u64;
+
+        info!("Creating new topic: '{}' with ID: {}", topic_name, id);
 
         topics.insert(
             id,
@@ -96,7 +106,7 @@ impl<T: Send + Sync + Clone + 'static> TopicHandler for InMemoryTopicHandler<T> 
             },
         );
 
-        Ok(receiver)
+        Ok((id, receiver))
     }
 
     async fn publish_to_topic(
@@ -106,6 +116,7 @@ impl<T: Send + Sync + Clone + 'static> TopicHandler for InMemoryTopicHandler<T> 
     ) -> Result<(), Self::GroupNotFoundError> {
         let mut topics = self.topics.lock().await;
         if let Some(topic) = topics.get_mut(&topic_id) {
+            info!("Publishing message to topic ID: {}", topic_id);
             let mut listeners = topic.listeners.lock().await;
 
             let mut closed = Vec::new();
@@ -113,8 +124,16 @@ impl<T: Send + Sync + Clone + 'static> TopicHandler for InMemoryTopicHandler<T> 
                 if listener.is_closed() {
                     closed.push(i);
                 } else if let Err(err) = listener.send(message.clone()) {
-                    eprintln!("Failed to send message to topic {topic_id}: {err}");
+                    error!("Failed to send message to topic {topic_id}: {err}");
                 }
+            }
+
+            if !closed.is_empty() {
+                info!(
+                    "Removing {} closed listeners from topic {}",
+                    closed.len(),
+                    topic_id
+                );
             }
 
             // remove from highest index to lowest
@@ -124,6 +143,10 @@ impl<T: Send + Sync + Clone + 'static> TopicHandler for InMemoryTopicHandler<T> 
 
             Ok(())
         } else {
+            warn!(
+                "Attempted to publish to non-existent topic ID: {}",
+                topic_id
+            );
             Err(GroupNotFoundError)
         }
     }
