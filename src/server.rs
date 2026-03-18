@@ -19,21 +19,21 @@ pub enum Data {
 
 pub struct Server<TTopicHandler = InMemoryTopicHandler<String>>
 where
-    TTopicHandler: TopicHandler + Default,
+    TTopicHandler: TopicHandler,
 {
     topic_manager: Arc<Mutex<TTopicHandler>>,
 }
 
 impl<T> Server<T>
 where
-    T: TopicHandler<TopicId = u64, Data = String> + Default + Send + 'static,
+    T: TopicHandler<TopicId = u64, Data = String> + Send + 'static,
     T::TopicType: Topic<TopicName = String>,
     T::GroupNotFoundError: std::fmt::Debug + Send + 'static,
     T::CreateGroupError: std::fmt::Debug + Send + 'static,
 {
-    pub fn new() -> Self {
+    pub fn new(topic_manager: T) -> Self {
         Self {
-            topic_manager: Arc::new(Mutex::new(T::default())),
+            topic_manager: Arc::new(Mutex::new(topic_manager)),
         }
     }
 

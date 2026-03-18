@@ -10,7 +10,7 @@ pub trait Topic {
 }
 
 #[async_trait]
-pub trait TopicHandler: Default + Send {
+pub trait TopicHandler: Send {
     type Data: Send + Sync + Clone + 'static;
     type TopicId: Ord + Copy + Send + 'static;
     type TopicType: Topic + Send + 'static;
@@ -49,12 +49,14 @@ impl<T: Send + Sync> Topic for InMemoryTopic<T> {
 pub struct InMemoryTopicHandler<T> {
     topics: Mutex<BTreeMap<u64, InMemoryTopic<T>>>,
 }
-
+#[derive(Debug)]
 pub struct GroupNotFoundError;
+#[derive(Debug)]
+
 pub enum CreateGroupError {}
 
 #[async_trait]
-impl<T: Send + Sync + Clone + Default + 'static> TopicHandler for InMemoryTopicHandler<T> {
+impl<T: Send + Sync + Clone + 'static> TopicHandler for InMemoryTopicHandler<T> {
     type Data = T;
     type TopicId = u64;
     type TopicType = InMemoryTopic<T>;
